@@ -14,12 +14,12 @@ LINKS=(
   "shell:.shell"
   "ghostty:.config/ghostty"
   "vimrc:.vimrc"
-  "worktrunk:.config/worktrunk"
 )
 
 # Links older versions created; removed if they still point into this repo.
 RETIRED_LINKS=(
   "helix:.config/helix"
+  "worktrunk:.config/worktrunk"
   "gitconfig:.gitconfig" # now included from a local ~/.gitconfig
 )
 
