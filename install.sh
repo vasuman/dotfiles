@@ -6,13 +6,30 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOADER_BEGIN="# dotfiles: source ~/.shell"
 LOADER_END="# dotfiles: end source ~/.shell"
 
+GIT_BEGIN="# dotfiles: include gitconfig"
+GIT_END="# dotfiles: end include gitconfig"
+
+# "<path in repo>:<path under $HOME>"
+LINKS=(
+  "shell:.shell"
+  "ghostty:.config/ghostty"
+  "vimrc:.vimrc"
+  "worktrunk:.config/worktrunk"
+)
+
+# Links older versions created; removed if they still point into this repo.
+RETIRED_LINKS=(
+  "helix:.config/helix"
+  "gitconfig:.gitconfig" # now included from a local ~/.gitconfig
+)
+
 usage() {
   cat <<EOF
 Usage: $0 [install|force|uninstall]
 
-  install    Link files and add shell loader blocks if missing (default)
-  force      Remove dotfiles-managed links/loaders, then install fresh
-  uninstall  Remove dotfiles-managed links/loaders
+  install    Link files, add shell loaders and the git include if missing (default)
+  force      Reinstall everything, backing up any files in the way
+  uninstall  Remove dotfiles-managed links, shell loaders and the git include
 EOF
 }
 
@@ -61,23 +78,77 @@ unlink_if_managed() {
   fi
 }
 
-remove_loader_block() {
-  local rc_file="$1"
-  [[ -f "$rc_file" ]] || return 0
+remove_retired_links() {
+  local entry dest
+  for entry in "${RETIRED_LINKS[@]}"; do
+    dest="${HOME}/${entry#*:}"
+    if [[ -L "$dest" && "$(readlink "$dest")" == "$SCRIPT_DIR/${entry%%:*}" ]]; then
+      rm "$dest"
+      echo "removed: $dest (retired)"
+    fi
+  done
+}
+
+# Remove a marked block, plus the one blank line before it, from a file.
+remove_block() {
+  local file="$1" begin="$2" end="$3"
+  [[ -f "$file" ]] || return 0
+  grep -qxF -e "$begin" -e "$end" "$file" || return 0
+
+  # Without a matching end marker we can't tell where the block stops.
+  if ! awk -v begin="$begin" -v end="$end" '
+    $0 == begin { if (open) bad=1; open=1 }
+    $0 == end { if (!open) bad=1; open=0 }
+    END { exit (bad || open) }
+  ' "$file"; then
+    echo "WARN: $file has unmatched dotfiles markers, leaving it alone"
+    return 0
+  fi
 
   local tmp
   tmp="$(mktemp)"
+  awk -v begin="$begin" -v end="$end" '
+    $0 == begin { skip=1; blank=0; next }
+    $0 == end { skip=0; next }
+    skip { next }
+    blank { print ""; blank=0 }
+    $0 == "" { blank=1; next }
+    { print }
+    END { if (blank) print "" }
+  ' "$file" >"$tmp"
 
-  awk \
-    -v begin="$LOADER_BEGIN" \
-    -v end="$LOADER_END" \
-    '
-      $0 == begin { skip=1; next }
-      $0 == end { skip=0; next }
-      !skip { print }
-    ' "$rc_file" >"$tmp"
+  # Write in place (not mv) to keep the file's permissions and any symlink.
+  cat "$tmp" >"$file"
+  rm "$tmp"
+  echo "removed: dotfiles block in $file"
+}
 
-  mv "$tmp" "$rc_file"
+# Put the include at the top so settings in the local ~/.gitconfig win.
+add_git_include() {
+  local file="${HOME}/.gitconfig"
+  local path_line="	path = \"$SCRIPT_DIR/gitconfig\""
+
+  if grep -qxF "$GIT_BEGIN" "$file" 2>/dev/null; then
+    if grep -qxF "$path_line" "$file"; then
+      echo "skip: $file (include already installed)"
+      return
+    fi
+    # The repo moved: replace the old block.
+    remove_block "$file" "$GIT_BEGIN" "$GIT_END"
+    if grep -qxF "$GIT_BEGIN" "$file"; then
+      return
+    fi
+  fi
+
+  local tmp
+  tmp="$(mktemp)"
+  printf '%s\n' "$GIT_BEGIN" "[include]" "$path_line" "$GIT_END" >"$tmp"
+  if [[ -f "$file" ]]; then
+    cat "$file" >>"$tmp"
+  fi
+  cat "$tmp" >"$file"
+  rm "$tmp"
+  echo "updated: $file"
 }
 
 add_bash_loader() {
@@ -128,19 +199,17 @@ EOF
 }
 
 install_links() {
-  link shell "${HOME}/.shell"
-  link ghostty "${HOME}/.config/ghostty"
-  link gitconfig "${HOME}/.gitconfig"
-  link helix "${HOME}/.config/helix"
-  link worktrunk "${HOME}/.config/worktrunk"
+  local entry
+  for entry in "${LINKS[@]}"; do
+    link "${entry%%:*}" "${HOME}/${entry#*:}"
+  done
 }
 
 uninstall_links() {
-  unlink_if_managed shell "${HOME}/.shell"
-  unlink_if_managed ghostty "${HOME}/.config/ghostty"
-  unlink_if_managed gitconfig "${HOME}/.gitconfig"
-  unlink_if_managed helix "${HOME}/.config/helix"
-  unlink_if_managed worktrunk "${HOME}/.config/worktrunk"
+  local entry
+  for entry in "${LINKS[@]}"; do
+    unlink_if_managed "${entry%%:*}" "${HOME}/${entry#*:}"
+  done
 }
 
 install_shell_loaders() {
@@ -149,28 +218,37 @@ install_shell_loaders() {
 }
 
 uninstall_shell_loaders() {
-  remove_loader_block "${HOME}/.zshrc"
-  remove_loader_block "${HOME}/.bashrc"
-  echo "removed: shell loader blocks"
+  remove_block "${HOME}/.zshrc" "$LOADER_BEGIN" "$LOADER_END"
+  remove_block "${HOME}/.bashrc" "$LOADER_BEGIN" "$LOADER_END"
+}
+
+install_all() {
+  remove_retired_links
+  install_links
+  add_git_include
+  install_shell_loaders
+}
+
+uninstall_all() {
+  remove_retired_links
+  uninstall_links
+  remove_block "${HOME}/.gitconfig" "$GIT_BEGIN" "$GIT_END"
+  uninstall_shell_loaders
 }
 
 mode="${1:-install}"
 
 case "$mode" in
   install)
-    install_links
-    install_shell_loaders
+    install_all
     ;;
   force)
     FORCE=1
-    uninstall_links
-    uninstall_shell_loaders
-    install_links
-    install_shell_loaders
+    uninstall_all
+    install_all
     ;;
   uninstall)
-    uninstall_links
-    uninstall_shell_loaders
+    uninstall_all
     ;;
   -h|--help|help)
     usage
